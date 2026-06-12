@@ -7,7 +7,7 @@
     "author": "Custom",
     "license": "LGPL-3",
     "website": "https://example.com",
-    "images": ["static/description/icon.svg"],
+    "images": ["static/description/icon.png"],
     "depends": ["base", "mail", "web", "hr", "stock", "project"],
     "data": [
         "security/ir.model.access.csv",

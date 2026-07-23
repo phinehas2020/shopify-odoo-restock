@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 import logging
 
+import requests
 from odoo import api, fields, models
 
 
@@ -168,8 +169,87 @@ class ShopifyRestockItem(models.Model):
                 "location_dest_id": dest_location.id,
                 "company_id": move.company_id.id,
             })
+        # Odoo 18 only completes picked moves.  Setting the move quantity alone
+        # leaves the move assigned and makes _action_done() silently skip it.
+        if "picked" in move._fields:
+            move.picked = True
+            move.move_line_ids.picked = True
         move._action_done()
+        move.invalidate_recordset(["state"])
+        if move.state != "done":
+            raise RuntimeError(
+                f"Stock move {move.id} did not complete (state: {move.state})."
+            )
         return move
+
+    def _push_quantity_to_shopify(self, quantity):
+        """Add the completed restock quantity to Shopify immediately."""
+        self.ensure_one()
+        ICP = self.env["ir.config_parameter"].sudo()
+        store_domain = ICP.get_param("odoo_shopify_restock.store_domain") or ""
+        access_token = ICP.get_param("odoo_shopify_restock.access_token") or ""
+        api_version = ICP.get_param("odoo_shopify_restock.api_version") or "2023-04"
+        location_numeric = (
+            self.location_id.location_id_numeric
+            if self.location_id and self.location_id.location_id_numeric
+            else ICP.get_param("odoo_shopify_restock.location_id_numeric")
+        )
+        variant_numeric = (self.variant_id_global or "").strip().split("/")[-1]
+        missing = [
+            name
+            for name, value in (
+                ("store domain", store_domain),
+                ("access token", access_token),
+                ("Shopify location", location_numeric),
+                ("Shopify variant", variant_numeric),
+            )
+            if not value
+        ]
+        if missing:
+            raise RuntimeError(
+                "Cannot update Shopify; missing " + ", ".join(missing) + "."
+            )
+
+        headers = {
+            "Content-Type": "application/json",
+            "X-Shopify-Access-Token": access_token,
+        }
+        base_url = f"https://{store_domain}/admin/api/{api_version}"
+        variant_response = requests.get(
+            f"{base_url}/variants/{variant_numeric}.json",
+            headers=headers,
+            timeout=30,
+        )
+        variant_response.raise_for_status()
+        inventory_item_id = (
+            (variant_response.json().get("variant") or {}).get("inventory_item_id")
+        )
+        if not inventory_item_id:
+            raise RuntimeError(
+                f"Shopify variant {variant_numeric} has no inventory item."
+            )
+
+        update_response = requests.post(
+            f"{base_url}/inventory_levels/adjust.json",
+            headers=headers,
+            json={
+                "inventory_item_id": int(inventory_item_id),
+                "location_id": int(location_numeric),
+                "available_adjustment": int(quantity),
+            },
+            timeout=30,
+        )
+        update_response.raise_for_status()
+        inventory_level = update_response.json().get("inventory_level") or {}
+        if "available" not in inventory_level:
+            raise RuntimeError("Shopify did not return the updated inventory level.")
+        _logger.info(
+            "Updated Shopify inventory for restock item %s by %+d; available is now %s",
+            self.id,
+            int(quantity),
+            inventory_level["available"],
+        )
+        return int(inventory_level["available"])
 
     def _dedupe_transfer_candidates(self):
         """Keep only the newest active snapshot per task/identity before transfer."""
@@ -249,7 +329,11 @@ class ShopifyRestockItem(models.Model):
                     "Transferring %s units of %s from %s to %s",
                     qty, product.display_name, source_location.complete_name, dest_location.complete_name
                 )
-                move = item._create_inventory_move(product, qty, source_location, dest_location)
+                with self.env.cr.savepoint():
+                    move = item._create_inventory_move(
+                        product, qty, source_location, dest_location
+                    )
+                    shopify_quantity = item._push_quantity_to_shopify(qty)
             except Exception as e:
                 _logger.exception("Inventory transfer failed for restock item %s", item.id)
                 item.sudo().write({
@@ -269,4 +353,9 @@ class ShopifyRestockItem(models.Model):
                 "superseded_at": transferred_at,
                 "superseded_reason": "transferred",
             })
-            _logger.info("Successfully transferred inventory for restock item %s (move %s)", item.id, move.id)
+            _logger.info(
+                "Successfully transferred restock item %s (move %s, Shopify quantity %s)",
+                item.id,
+                move.id,
+                shopify_quantity,
+            )

@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 import logging
+import uuid
 
 import requests
 from odoo import api, fields, models
@@ -182,14 +183,17 @@ class ShopifyRestockItem(models.Model):
             )
         return move
 
-    def _push_quantity_to_shopify(self, quantity):
-        """Add the completed restock quantity to Shopify immediately."""
+    def _transfer_quantity_in_shopify(self, quantity):
+        """Move available inventory from Fulfillment to Retail in Shopify."""
         self.ensure_one()
         ICP = self.env["ir.config_parameter"].sudo()
         store_domain = ICP.get_param("odoo_shopify_restock.store_domain") or ""
         access_token = ICP.get_param("odoo_shopify_restock.access_token") or ""
-        api_version = ICP.get_param("odoo_shopify_restock.api_version") or "2023-04"
-        location_numeric = (
+        api_version = ICP.get_param("odoo_shopify_restock.api_version") or "2026-01"
+        source_location_numeric = ICP.get_param(
+            "odoo_shopify_restock.source_location_id_numeric"
+        )
+        destination_location_numeric = (
             self.location_id.location_id_numeric
             if self.location_id and self.location_id.location_id_numeric
             else ICP.get_param("odoo_shopify_restock.location_id_numeric")
@@ -200,7 +204,8 @@ class ShopifyRestockItem(models.Model):
             for name, value in (
                 ("store domain", store_domain),
                 ("access token", access_token),
-                ("Shopify location", location_numeric),
+                ("Shopify source location", source_location_numeric),
+                ("Shopify destination location", destination_location_numeric),
                 ("Shopify variant", variant_numeric),
             )
             if not value
@@ -208,6 +213,10 @@ class ShopifyRestockItem(models.Model):
         if missing:
             raise RuntimeError(
                 "Cannot update Shopify; missing " + ", ".join(missing) + "."
+            )
+        if str(source_location_numeric) == str(destination_location_numeric):
+            raise RuntimeError(
+                "Shopify source and destination locations must be different."
             )
 
         headers = {
@@ -229,27 +238,138 @@ class ShopifyRestockItem(models.Model):
                 f"Shopify variant {variant_numeric} has no inventory item."
             )
 
-        update_response = requests.post(
-            f"{base_url}/inventory_levels/adjust.json",
+        levels_response = requests.get(
+            f"{base_url}/inventory_levels.json",
             headers=headers,
-            json={
-                "inventory_item_id": int(inventory_item_id),
-                "location_id": int(location_numeric),
-                "available_adjustment": int(quantity),
+            params={
+                "inventory_item_ids": int(inventory_item_id),
+                "location_ids": ",".join(
+                    [
+                        str(source_location_numeric),
+                        str(destination_location_numeric),
+                    ]
+                ),
             },
             timeout=30,
         )
-        update_response.raise_for_status()
-        inventory_level = update_response.json().get("inventory_level") or {}
-        if "available" not in inventory_level:
-            raise RuntimeError("Shopify did not return the updated inventory level.")
-        _logger.info(
-            "Updated Shopify inventory for restock item %s by %+d; available is now %s",
-            self.id,
-            int(quantity),
-            inventory_level["available"],
+        levels_response.raise_for_status()
+        levels_before = {
+            str(level.get("location_id")): int(level.get("available") or 0)
+            for level in (levels_response.json().get("inventory_levels") or [])
+        }
+        source_before = levels_before.get(str(source_location_numeric), 0)
+        destination_before = levels_before.get(
+            str(destination_location_numeric), 0
         )
-        return int(inventory_level["available"])
+        if source_before < int(quantity):
+            raise RuntimeError(
+                "Shopify Fulfillment has "
+                f"{source_before} available, but {int(quantity)} are required."
+            )
+
+        mutation = """
+            mutation MoveRestockInventory(
+                $input: InventoryMoveQuantitiesInput!,
+                $idempotencyKey: String!
+            ) {
+                inventoryMoveQuantities(input: $input)
+                    @idempotent(key: $idempotencyKey) {
+                    userErrors { field message code }
+                    inventoryAdjustmentGroup {
+                        createdAt
+                        referenceDocumentUri
+                        changes(quantityNames: ["available"]) {
+                            name
+                            delta
+                        }
+                    }
+                }
+            }
+        """
+        reference_uri = (
+            f"gid://odoo-shopify-restock/RestockItem/{self.id}"
+        )
+        idempotency_key = str(
+            uuid.uuid5(
+                uuid.NAMESPACE_URL,
+                f"{reference_uri}:{inventory_item_id}:{int(quantity)}",
+            )
+        )
+        move_response = requests.post(
+            f"{base_url}/graphql.json",
+            headers=headers,
+            json={
+                "query": mutation,
+                "variables": {
+                    "idempotencyKey": idempotency_key,
+                    "input": {
+                        "reason": "correction",
+                        "referenceDocumentUri": reference_uri,
+                        "changes": [
+                            {
+                                "quantity": int(quantity),
+                                "inventoryItemId": (
+                                    f"gid://shopify/InventoryItem/"
+                                    f"{inventory_item_id}"
+                                ),
+                                "from": {
+                                    "locationId": (
+                                        f"gid://shopify/Location/"
+                                        f"{source_location_numeric}"
+                                    ),
+                                    "name": "available",
+                                },
+                                "to": {
+                                    "locationId": (
+                                        f"gid://shopify/Location/"
+                                        f"{destination_location_numeric}"
+                                    ),
+                                    "name": "available",
+                                },
+                            }
+                        ],
+                    },
+                },
+            },
+            timeout=30,
+        )
+        move_response.raise_for_status()
+        response_json = move_response.json()
+        if response_json.get("errors"):
+            raise RuntimeError(
+                f"Shopify inventory transfer failed: {response_json['errors']}"
+            )
+        payload = (
+            (response_json.get("data") or {}).get("inventoryMoveQuantities")
+            or {}
+        )
+        if payload.get("userErrors"):
+            raise RuntimeError(
+                f"Shopify inventory transfer failed: {payload['userErrors']}"
+            )
+        if not payload.get("inventoryAdjustmentGroup"):
+            raise RuntimeError(
+                "Shopify did not confirm the inventory transfer."
+            )
+
+        source_after = source_before - int(quantity)
+        destination_after = destination_before + int(quantity)
+        _logger.info(
+            "Moved %s Shopify units for restock item %s: "
+            "Fulfillment %s -> %s, Retail %s -> %s",
+            int(quantity),
+            self.id,
+            source_before,
+            source_after,
+            destination_before,
+            destination_after,
+        )
+        return {
+            "source_before": source_before,
+            "source_after": source_after,
+            "destination_before": destination_before,
+            "destination_after": destination_after,
+        }
 
     def _dedupe_transfer_candidates(self):
         """Keep only the newest active snapshot per task/identity before transfer."""
@@ -324,6 +444,24 @@ class ShopifyRestockItem(models.Model):
                 })
                 _logger.error("No destination location configured for restock item %s", item.id)
                 continue
+            available_qty = self.env["stock.quant"].sudo()._get_available_quantity(
+                product, source_location
+            )
+            if available_qty < qty:
+                item.sudo().write({
+                    "inventory_transfer_error": (
+                        f"Odoo Fulfillment has {available_qty:g} available, "
+                        f"but {qty} are required."
+                    ),
+                })
+                _logger.warning(
+                    "Insufficient Odoo source inventory for restock item %s: "
+                    "%s available, %s required",
+                    item.id,
+                    available_qty,
+                    qty,
+                )
+                continue
             try:
                 _logger.info(
                     "Transferring %s units of %s from %s to %s",
@@ -333,7 +471,7 @@ class ShopifyRestockItem(models.Model):
                     move = item._create_inventory_move(
                         product, qty, source_location, dest_location
                     )
-                    shopify_quantity = item._push_quantity_to_shopify(qty)
+                    shopify_transfer = item._transfer_quantity_in_shopify(qty)
             except Exception as e:
                 _logger.exception("Inventory transfer failed for restock item %s", item.id)
                 item.sudo().write({
@@ -354,8 +492,9 @@ class ShopifyRestockItem(models.Model):
                 "superseded_reason": "transferred",
             })
             _logger.info(
-                "Successfully transferred restock item %s (move %s, Shopify quantity %s)",
+                "Successfully transferred restock item %s "
+                "(move %s, Shopify transfer %s)",
                 item.id,
                 move.id,
-                shopify_quantity,
+                shopify_transfer,
             )

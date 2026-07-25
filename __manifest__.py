@@ -2,7 +2,7 @@
 {
     "name": "Shopify Restock Alerts",
     "summary": "Fetch Shopify inventory, create restock tasks, and transfer inventory when completed",
-    "version": "18.0.1.1.7",
+    "version": "18.0.1.1.8",
     "category": "Inventory/Integration",
     "author": "Custom",
     "license": "LGPL-3",

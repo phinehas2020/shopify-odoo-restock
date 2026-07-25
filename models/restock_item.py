@@ -268,11 +268,11 @@ class ShopifyRestockItem(models.Model):
             )
 
         mutation = """
-            mutation MoveRestockInventory(
-                $input: InventoryMoveQuantitiesInput!,
+            mutation AdjustRestockInventory(
+                $input: InventoryAdjustQuantitiesInput!,
                 $idempotencyKey: String!
             ) {
-                inventoryMoveQuantities(input: $input)
+                inventoryAdjustQuantities(input: $input)
                     @idempotent(key: $idempotencyKey) {
                     userErrors { field message code }
                     inventoryAdjustmentGroup {
@@ -292,7 +292,10 @@ class ShopifyRestockItem(models.Model):
         idempotency_key = str(
             uuid.uuid5(
                 uuid.NAMESPACE_URL,
-                f"{reference_uri}:{inventory_item_id}:{int(quantity)}",
+                (
+                    f"{reference_uri}:two-location-adjust-v2:"
+                    f"{inventory_item_id}:{int(quantity)}"
+                ),
             )
         )
         move_response = requests.post(
@@ -304,29 +307,33 @@ class ShopifyRestockItem(models.Model):
                     "idempotencyKey": idempotency_key,
                     "input": {
                         "reason": "correction",
+                        "name": "available",
                         "referenceDocumentUri": reference_uri,
                         "changes": [
                             {
-                                "quantity": int(quantity),
+                                "delta": -int(quantity),
+                                "changeFromQuantity": source_before,
                                 "inventoryItemId": (
                                     f"gid://shopify/InventoryItem/"
                                     f"{inventory_item_id}"
                                 ),
-                                "from": {
-                                    "locationId": (
-                                        f"gid://shopify/Location/"
-                                        f"{source_location_numeric}"
-                                    ),
-                                    "name": "available",
-                                },
-                                "to": {
-                                    "locationId": (
-                                        f"gid://shopify/Location/"
-                                        f"{destination_location_numeric}"
-                                    ),
-                                    "name": "available",
-                                },
-                            }
+                                "locationId": (
+                                    f"gid://shopify/Location/"
+                                    f"{source_location_numeric}"
+                                ),
+                            },
+                            {
+                                "delta": int(quantity),
+                                "changeFromQuantity": destination_before,
+                                "inventoryItemId": (
+                                    f"gid://shopify/InventoryItem/"
+                                    f"{inventory_item_id}"
+                                ),
+                                "locationId": (
+                                    f"gid://shopify/Location/"
+                                    f"{destination_location_numeric}"
+                                ),
+                            },
                         ],
                     },
                 },
@@ -340,7 +347,7 @@ class ShopifyRestockItem(models.Model):
                 f"Shopify inventory transfer failed: {response_json['errors']}"
             )
         payload = (
-            (response_json.get("data") or {}).get("inventoryMoveQuantities")
+            (response_json.get("data") or {}).get("inventoryAdjustQuantities")
             or {}
         )
         if payload.get("userErrors"):

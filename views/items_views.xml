@@ -5,7 +5,9 @@
     <field name="name">shopify.restock.item.tree</field>
     <field name="model">shopify.restock.item</field>
     <field name="arch" type="xml">
-      <list>
+      <list decoration-success="inventory_transferred and not inventory_transfer_error and not inventory_transfer_warning"
+            decoration-warning="inventory_transfer_warning"
+            decoration-danger="inventory_transfer_error">
         <field name="run_timestamp"/>
         <field name="urgency"/>
         <field name="product_title"/>
@@ -24,6 +26,7 @@
         <field name="task_state"/>
         <field name="inventory_transferred"/>
         <field name="inventory_transfer_error"/>
+        <field name="inventory_transfer_warning"/>
       </list>
     </field>
   </record>
@@ -66,6 +69,7 @@
             <field name="inventory_transferred_at"/>
             <field name="inventory_transferred_by"/>
             <field name="inventory_transfer_error"/>
+            <field name="inventory_transfer_warning"/>
           </group>
         </sheet>
       </form>

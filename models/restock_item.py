@@ -4,6 +4,7 @@ import uuid
 
 import requests
 from odoo import api, fields, models
+from odoo.tools.float_utils import float_compare
 
 
 _logger = logging.getLogger(__name__)
@@ -79,6 +80,7 @@ class ShopifyRestockItem(models.Model):
         copy=False,
     )
     inventory_transfer_error = fields.Char(string="Transfer Error", copy=False)
+    inventory_transfer_warning = fields.Char(string="Transfer Warning", copy=False)
 
     @api.depends("todo_task_id", "todo_task_id.state", "todo_task_id.stage_id")
     def _compute_task_state(self):
@@ -183,9 +185,12 @@ class ShopifyRestockItem(models.Model):
             )
         return move
 
-    def _transfer_quantity_in_shopify(self, quantity):
+    def _transfer_quantity_in_shopify(
+        self, quantity, expected_destination_after=None
+    ):
         """Move available inventory from Fulfillment to Retail in Shopify."""
         self.ensure_one()
+        quantity = int(quantity)
         ICP = self.env["ir.config_parameter"].sudo()
         store_domain = ICP.get_param("odoo_shopify_restock.store_domain") or ""
         access_token = ICP.get_param("odoo_shopify_restock.access_token") or ""
@@ -261,10 +266,43 @@ class ShopifyRestockItem(models.Model):
         destination_before = levels_before.get(
             str(destination_location_numeric), 0
         )
-        if source_before < int(quantity):
-            raise RuntimeError(
-                "Shopify Fulfillment has "
-                f"{source_before} available, but {int(quantity)} are required."
+        if expected_destination_after is not None:
+            try:
+                expected_destination_after = int(expected_destination_after)
+            except (TypeError, ValueError) as exc:
+                raise RuntimeError(
+                    "Expected Shopify destination quantity must be an integer."
+                ) from exc
+            if destination_before == expected_destination_after:
+                _logger.warning(
+                    "Skipping Shopify adjustment for restock item %s: Retail "
+                    "already has the expected post-transfer quantity %s",
+                    self.id,
+                    destination_before,
+                )
+                return {
+                    "source_before": source_before,
+                    "source_after": source_before,
+                    "destination_before": destination_before,
+                    "destination_after": destination_before,
+                    "skipped": True,
+                }
+            projected_destination = destination_before + quantity
+            if projected_destination != expected_destination_after:
+                raise RuntimeError(
+                    f"Shopify Retail would become {projected_destination}, but "
+                    f"Odoo Retail will have {expected_destination_after}. "
+                    "No inventory adjustment was sent."
+                )
+        if source_before < quantity:
+            _logger.warning(
+                "Proceeding with Shopify transfer for restock item %s despite "
+                "insufficient source inventory: %s available, %s required; "
+                "source will become %s",
+                self.id,
+                source_before,
+                quantity,
+                source_before - quantity,
             )
 
         mutation = """
@@ -294,7 +332,7 @@ class ShopifyRestockItem(models.Model):
                 uuid.NAMESPACE_URL,
                 (
                     f"{reference_uri}:two-location-adjust-v2:"
-                    f"{inventory_item_id}:{int(quantity)}"
+                    f"{inventory_item_id}:{quantity}"
                 ),
             )
         )
@@ -311,7 +349,7 @@ class ShopifyRestockItem(models.Model):
                         "referenceDocumentUri": reference_uri,
                         "changes": [
                             {
-                                "delta": -int(quantity),
+                                "delta": -quantity,
                                 "changeFromQuantity": source_before,
                                 "inventoryItemId": (
                                     f"gid://shopify/InventoryItem/"
@@ -323,7 +361,7 @@ class ShopifyRestockItem(models.Model):
                                 ),
                             },
                             {
-                                "delta": int(quantity),
+                                "delta": quantity,
                                 "changeFromQuantity": destination_before,
                                 "inventoryItemId": (
                                     f"gid://shopify/InventoryItem/"
@@ -359,12 +397,12 @@ class ShopifyRestockItem(models.Model):
                 "Shopify did not confirm the inventory transfer."
             )
 
-        source_after = source_before - int(quantity)
-        destination_after = destination_before + int(quantity)
+        source_after = source_before - quantity
+        destination_after = destination_before + quantity
         _logger.info(
             "Moved %s Shopify units for restock item %s: "
             "Fulfillment %s -> %s, Retail %s -> %s",
-            int(quantity),
+            quantity,
             self.id,
             source_before,
             source_after,
@@ -376,7 +414,45 @@ class ShopifyRestockItem(models.Model):
             "source_after": source_after,
             "destination_before": destination_before,
             "destination_after": destination_after,
+            "skipped": False,
         }
+
+    def _build_negative_inventory_warning(self, quantity, balances):
+        """Describe negative balances left by an otherwise valid transfer."""
+        self.ensure_one()
+        negative_balances = []
+        for label, before, after, rounding in balances:
+            if float_compare(after, 0, precision_rounding=rounding) < 0:
+                negative_balances.append(f"{label} {before:g} -> {after:g}")
+        if not negative_balances:
+            return False
+        product_label = f"[{self.sku}] " if self.sku else ""
+        product_label += self.product_title or self.display_name
+        return (
+            f"Transfer completed with negative inventory for {quantity:g} units "
+            f"of {product_label}: {'; '.join(negative_balances)}. "
+            "Human inventory reconciliation is required."
+        )
+
+    def _notify_transfer_warning(self, warning):
+        """Post the warning to the task and notify its assigned users."""
+        self.ensure_one()
+        if not warning or not self.todo_task_id:
+            return
+        task = self.todo_task_id.sudo()
+        try:
+            partner_ids = (
+                task.user_ids.mapped("partner_id").ids
+                if "user_ids" in task._fields
+                else []
+            )
+            task.message_post(body=warning, partner_ids=partner_ids)
+        except Exception:  # pylint: disable=broad-except
+            _logger.exception(
+                "Restock item %s transferred with a warning, but its task "
+                "notification failed",
+                self.id,
+            )
 
     def _dedupe_transfer_candidates(self):
         """Keep only the newest active snapshot per task/identity before transfer."""
@@ -427,6 +503,7 @@ class ShopifyRestockItem(models.Model):
             if qty <= 0:
                 item.sudo().write({
                     "inventory_transfer_error": "No restock amount to transfer.",
+                    "inventory_transfer_warning": False,
                 })
                 _logger.warning("Restock item %s has no quantity to transfer", item.id)
                 continue
@@ -434,6 +511,7 @@ class ShopifyRestockItem(models.Model):
             if not product:
                 item.sudo().write({
                     "inventory_transfer_error": f"No Odoo product found for SKU '{item.sku or ''}'.",
+                    "inventory_transfer_warning": False,
                 })
                 _logger.warning("No Odoo product found for SKU '%s' (item %s)", item.sku, item.id)
                 continue
@@ -441,6 +519,7 @@ class ShopifyRestockItem(models.Model):
             if not source_location:
                 item.sudo().write({
                     "inventory_transfer_error": "No source location (warehouse) configured. Set Source Location in Shopify Restock settings.",
+                    "inventory_transfer_warning": False,
                 })
                 _logger.error("No source location configured for restock item %s", item.id)
                 continue
@@ -448,27 +527,58 @@ class ShopifyRestockItem(models.Model):
             if not dest_location:
                 item.sudo().write({
                     "inventory_transfer_error": "No destination location (retail) configured. Link Odoo location to Shopify location or set in settings.",
+                    "inventory_transfer_warning": False,
                 })
                 _logger.error("No destination location configured for restock item %s", item.id)
                 continue
-            available_qty = self.env["stock.quant"].sudo()._get_available_quantity(
-                product, source_location
-            )
-            if available_qty < qty:
+            if source_location == dest_location:
                 item.sudo().write({
                     "inventory_transfer_error": (
-                        f"Odoo Fulfillment has {available_qty:g} available, "
-                        f"but {qty} are required."
+                        "Odoo source and destination locations must be different."
                     ),
+                    "inventory_transfer_warning": False,
                 })
-                _logger.warning(
-                    "Insufficient Odoo source inventory for restock item %s: "
-                    "%s available, %s required",
+                _logger.error(
+                    "Odoo source and destination are identical for restock item %s",
                     item.id,
-                    available_qty,
-                    qty,
                 )
                 continue
+            quant_model = self.env["stock.quant"].sudo()
+            odoo_source_before = quant_model._get_available_quantity(
+                product, source_location, allow_negative=True
+            )
+            odoo_destination_before = quant_model._get_available_quantity(
+                product, dest_location, allow_negative=True
+            )
+            expected_destination_quantity = odoo_destination_before + qty
+            expected_destination_after = int(round(expected_destination_quantity))
+            if float_compare(
+                expected_destination_quantity,
+                expected_destination_after,
+                precision_rounding=product.uom_id.rounding,
+            ):
+                item.sudo().write({
+                    "inventory_transfer_error": (
+                        f"Odoo destination quantity {expected_destination_quantity:g} "
+                        "is not a whole unit, so Shopify cannot be reconciled safely."
+                    ),
+                    "inventory_transfer_warning": False,
+                })
+                continue
+            if float_compare(
+                odoo_source_before,
+                qty,
+                precision_rounding=product.uom_id.rounding,
+            ) < 0:
+                _logger.warning(
+                    "Proceeding with restock item %s despite insufficient Odoo "
+                    "source inventory: %s available, %s required; source will "
+                    "become %s",
+                    item.id,
+                    odoo_source_before,
+                    qty,
+                    odoo_source_before - qty,
+                )
             try:
                 _logger.info(
                     "Transferring %s units of %s from %s to %s",
@@ -478,13 +588,64 @@ class ShopifyRestockItem(models.Model):
                     move = item._create_inventory_move(
                         product, qty, source_location, dest_location
                     )
-                    shopify_transfer = item._transfer_quantity_in_shopify(qty)
+                    shopify_transfer = item._transfer_quantity_in_shopify(
+                        qty,
+                        expected_destination_after=expected_destination_after,
+                    )
+                    quant_model.invalidate_model(["quantity", "reserved_quantity"])
+                    odoo_source_after = quant_model._get_available_quantity(
+                        product, source_location, allow_negative=True
+                    )
+                    odoo_destination_after = quant_model._get_available_quantity(
+                        product, dest_location, allow_negative=True
+                    )
             except Exception as e:
                 _logger.exception("Inventory transfer failed for restock item %s", item.id)
                 item.sudo().write({
                     "inventory_transfer_error": f"Transfer failed: {str(e)[:200]}",
+                    "inventory_transfer_warning": False,
                 })
                 continue
+            warning = item._build_negative_inventory_warning(
+                qty,
+                [
+                    (
+                        f"Odoo {source_location.complete_name}",
+                        odoo_source_before,
+                        odoo_source_after,
+                        product.uom_id.rounding,
+                    ),
+                    (
+                        f"Odoo {dest_location.complete_name}",
+                        odoo_destination_before,
+                        odoo_destination_after,
+                        product.uom_id.rounding,
+                    ),
+                    (
+                        "Shopify Fulfillment",
+                        shopify_transfer["source_before"],
+                        shopify_transfer["source_after"],
+                        1,
+                    ),
+                    (
+                        "Shopify Retail",
+                        shopify_transfer["destination_before"],
+                        shopify_transfer["destination_after"],
+                        1,
+                    ),
+                ],
+            )
+            if shopify_transfer.get("skipped"):
+                reconciliation_note = (
+                    "Shopify Retail was already at the expected post-transfer "
+                    f"quantity {shopify_transfer['destination_after']}; no "
+                    "Shopify adjustment was sent."
+                )
+                warning = (
+                    f"{warning} {reconciliation_note}"
+                    if warning
+                    else reconciliation_note
+                )
             transferred_by_uid = item.env.context.get("transferred_by_uid") or item.env.user.id
             transferred_at = fields.Datetime.now()
             item.sudo().write({
@@ -493,15 +654,18 @@ class ShopifyRestockItem(models.Model):
                 "inventory_transferred_at": transferred_at,
                 "inventory_transferred_by": transferred_by_uid,
                 "inventory_transfer_error": False,
+                "inventory_transfer_warning": warning,
                 "is_active_snapshot": False,
                 "superseded_by_item_id": False,
                 "superseded_at": transferred_at,
                 "superseded_reason": "transferred",
             })
+            item._notify_transfer_warning(warning)
             _logger.info(
-                "Successfully transferred restock item %s "
-                "(move %s, Shopify transfer %s)",
+                "Successfully transferred restock item %s (move %s, Shopify "
+                "transfer %s, warning %s)",
                 item.id,
                 move.id,
                 shopify_transfer,
+                warning or "none",
             )

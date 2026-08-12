@@ -12,7 +12,9 @@
             <field name="shopify_access_token" password="True"/>
             <field name="shopify_api_version"/>
           </group>
-          <group string="Inventory Location">
+          <group string="Shopify Inventory Transfer">
+            <field name="shopify_source_location_id_global"/>
+            <field name="shopify_source_location_id_numeric"/>
             <field name="shopify_location_id_global"/>
             <field name="shopify_location_id_numeric"/>
           </group>
@@ -56,6 +58,6 @@
     <field name="view_mode">form</field>
     <field name="view_id" ref="view_shopify_restock_settings"/>
     <field name="target">new</field>
-    <field name="context">{"default_shopify_api_version": "2023-04"}</field>
+    <field name="context">{"default_shopify_api_version": "2026-01"}</field>
   </record>
 </odoo>

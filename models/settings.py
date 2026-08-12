@@ -27,15 +27,23 @@ class ResConfigSettings(models.TransientModel):
     )
     shopify_api_version = fields.Char(
         string="Shopify API Version",
-        default="2023-04",
-        help="e.g. 2023-04",
+        default="2026-01",
+        help="e.g. 2026-01",
+    )
+    shopify_source_location_id_global = fields.Char(
+        string="Shopify Source Location ID (Global)",
+        help="Fulfillment location, e.g. gid://shopify/Location/123456789",
+    )
+    shopify_source_location_id_numeric = fields.Char(
+        string="Shopify Source Location ID (Numeric)",
+        help="Fulfillment location, e.g. 123456789",
     )
     shopify_location_id_global = fields.Char(
-        string="Shopify Location ID (Global)",
+        string="Shopify Destination Location ID (Global)",
         help="e.g. gid://shopify/Location/123456789",
     )
     shopify_location_id_numeric = fields.Char(
-        string="Shopify Location ID (Numeric)",
+        string="Shopify Destination Location ID (Numeric)",
         help="e.g. 123456789",
     )
 
@@ -115,7 +123,13 @@ class ResConfigSettings(models.TransientModel):
         res.update(
             shopify_store_domain=ICP.get_param("odoo_shopify_restock.store_domain", default=""),
             shopify_access_token=ICP.get_param("odoo_shopify_restock.access_token", default=""),
-            shopify_api_version=ICP.get_param("odoo_shopify_restock.api_version", default="2023-04"),
+            shopify_api_version=ICP.get_param("odoo_shopify_restock.api_version", default="2026-01"),
+            shopify_source_location_id_global=ICP.get_param(
+                "odoo_shopify_restock.source_location_id_global", default=""
+            ),
+            shopify_source_location_id_numeric=ICP.get_param(
+                "odoo_shopify_restock.source_location_id_numeric", default=""
+            ),
             shopify_location_id_global=ICP.get_param("odoo_shopify_restock.location_id_global", default=""),
             shopify_location_id_numeric=ICP.get_param("odoo_shopify_restock.location_id_numeric", default=""),
             restock_project_id=int(ICP.get_param("odoo_shopify_restock.project_id", default="0") or 0) or False,
@@ -174,6 +188,14 @@ class ResConfigSettings(models.TransientModel):
         ICP.set_param("odoo_shopify_restock.store_domain", self.shopify_store_domain or "")
         ICP.set_param("odoo_shopify_restock.access_token", self.shopify_access_token or "")
         ICP.set_param("odoo_shopify_restock.api_version", self.shopify_api_version or "")
+        ICP.set_param(
+            "odoo_shopify_restock.source_location_id_global",
+            self.shopify_source_location_id_global or "",
+        )
+        ICP.set_param(
+            "odoo_shopify_restock.source_location_id_numeric",
+            self.shopify_source_location_id_numeric or "",
+        )
         ICP.set_param("odoo_shopify_restock.location_id_global", self.shopify_location_id_global or "")
         ICP.set_param("odoo_shopify_restock.location_id_numeric", self.shopify_location_id_numeric or "")
         ICP.set_param("odoo_shopify_restock.project_id", str(self.restock_project_id.id or 0))

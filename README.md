@@ -22,3 +22,7 @@ This module pulls Shopify inventory data, sends restock alerts, and can generate
 - Go to Shopify Restock > Retail Inventory.
 - Pick the retail location (recommended) and click Generate CSV.
 - The report includes only items with stock on hand at that location.
+
+## License
+
+Licensed under [MITNC-1.0](LICENSE).
